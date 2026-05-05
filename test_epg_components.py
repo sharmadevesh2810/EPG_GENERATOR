@@ -1,175 +1,180 @@
 import os
 import csv
-import tempfile
 import logging
 from datetime import datetime, timedelta
-import xml.etree.ElementTree as ET
 
 # ==========================================
 # 0. MUTE SCRIPT WARNINGS DURING TESTING
 # ==========================================
 logging.disable(logging.CRITICAL)
 
-# ==========================================
-# 1. IMPORT TARGET FUNCTIONS FROM MAIN SCRIPT
-# ==========================================
 try:
     import generate_epg
+    # Establish a baseline config for reliable testing
     generate_epg.CONFIG["PLAYOUT_DURATION_DAYS"] = 1
     generate_epg.CONFIG["LANGUAGES"] = ["eng", "hin"]
+    generate_epg.CONFIG["MAX_FILES_TO_GENERATE"] = 0
 except ImportError:
-    print("FATAL ERROR: Could not find 'generate_epg.py'. Ensure both files are in the same folder.")
+    print("FATAL ERROR: Could not find 'generate_epg.py'.")
     exit()
 
 # ==========================================
-# 2. TEST DEFINITIONS & EXECUTION ENGINE
+# 1. TEST EXECUTION ENGINE
 # ==========================================
-def execute_test(expected_condition):
+def execute_test(test_id, component, description, input_data, expected_desc, validation_func):
+    """Executes a test and returns a highly detailed row for the Excel report."""
     try:
-        return "PASS" if expected_condition() else "FAIL"
-    except Exception:
-        return "FAIL"
+        passed, actual_desc, reason = validation_func()
+        status = "PASS" if passed else "FAIL"
+        
+        if passed:
+            actual_desc = expected_desc
+            reason = "N/A - Executed Successfully"
+            
+        return [test_id, component, description, input_data, expected_desc, actual_desc, reason, status]
+    except Exception as e:
+        return [test_id, component, description, input_data, expected_desc, f"System Crash/Exception", f"Error: {str(e)}", "FAIL"]
 
+# ==========================================
+# 2. TEST DEFINITIONS
+# ==========================================
 def run_all_tests():
-    results = {
-        "COMPONENT_A": [], "COMPONENT_B": [], "COMPONENT_C": [],
-        "COMPONENT_D": [], "COMPONENT_E": [],
-        "TOTAL_TESTS": 0, "TOTAL_PASSED": 0
-    }
+    results = []
 
-    # --- COMPONENT A: UTC Math ---
-    utc_tests = [
-        ("TC-UTC-01", "Parse positive offset", '"+05:30"', lambda: generate_epg.get_utc_offset_delta("+05:30") == timedelta(hours=5, minutes=30)),
-        ("TC-UTC-02", "Parse negative offset", '"-04:00"', lambda: generate_epg.get_utc_offset_delta("-04:00") == timedelta(hours=-4)),
-        ("TC-UTC-03", "Parse Zulu time (Z)", '"Z"', lambda: generate_epg.get_utc_offset_delta("Z") == timedelta(0)),
-        ("TC-UTC-04", "Handle empty string", '""', lambda: generate_epg.get_utc_offset_delta("") == timedelta(0)),
-        ("TC-UTC-05", "Handle malformed data", '"InvalidString"', lambda: generate_epg.get_utc_offset_delta("InvalidString") == timedelta(0))
-    ]
-    for t_id, desc, inp, cond in utc_tests:
-        stat = execute_test(cond)
-        results["COMPONENT_A"].append((t_id, desc, inp, stat))
-        results["TOTAL_TESTS"] += 1; results["TOTAL_PASSED"] += (1 if stat == "PASS" else 0)
-
-    # --- COMPONENT B: XML Namespaces ---
-    def check_nms():
-        tree = ET.ElementTree(ET.fromstring('<root xmlns="http://test.com/namespace"><child>Test</child></root>'))
-        return '}' not in generate_epg.remove_namespaces(tree).getroot().tag
+    # Mock Data to feed the XML builder
+    dummy_events = [{
+        "start": datetime(2026, 5, 4, 12, 0, 0), 
+        "duration": timedelta(minutes=30), 
+        "title": "Mock Title"
+    }]
     
-    nms_tests = [
-        ("TC-NMS-01", "Strip valid namespace", "<root xmlns=..>", check_nms),
-        ("TC-NMS-02", "Process XML w/o namespace", "<root>", lambda: generate_epg.remove_namespaces(ET.ElementTree(ET.fromstring('<root></root>'))).getroot().tag == 'root')
-    ]
-    for t_id, desc, inp, cond in nms_tests:
-        stat = execute_test(cond)
-        results["COMPONENT_B"].append((t_id, desc, inp, stat))
-        results["TOTAL_TESTS"] += 1; results["TOTAL_PASSED"] += (1 if stat == "PASS" else 0)
+    # ---------------------------------------------------------
+    # COMPONENT A: XML ASSEMBLY & FORMATTING
+    # ---------------------------------------------------------
+    def test_service_id():
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        if 'Service id="Test_CH"' in out: return True, "Service ID injected", ""
+        return False, "Service ID missing or malformed", "XML Builder failed to inject channel name"
+        
+    def test_utc_format():
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        if 'start="2026-05-04T12:00:00Z"' in out: return True, "Time formatted as UTC with 'Z'", ""
+        return False, "Time incorrectly formatted", "Failed to enforce ISO 8601 UTC standard"
 
-    # --- COMPONENT C: XML Builder ---
-    dummy_events = [{"start": datetime(2026, 5, 4, 12, 0, 0), "duration": timedelta(minutes=30), "translations": {"eng": {"title": "Mock Title", "summary": "Mock"}}, "genre_id": "6", "parental_rating": "12"}]
-    test_xml = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+    def test_xml_escaping():
+        # Inject dangerous characters that break raw XML
+        evil_events = [{"start": datetime(2026, 5, 4, 12, 0, 0), "duration": timedelta(minutes=30), "title": "Tom & Jerry > Live"}]
+        out = generate_epg.build_eventis_xml("Test_CH", evil_events)
+        if 'Tom &amp; Jerry &gt; Live' in out: return True, "Special characters escaped to &amp; and &gt;", ""
+        return False, "Characters remained unescaped", "HTML escape function failed"
+
+    results.append(execute_test("TC-XML-01", "XML Builder", "Validates that the Channel Name is correctly injected as the Service ID.", "Channel Name: 'Test_CH'", "Service id=\"Test_CH\"", test_service_id))
+    results.append(execute_test("TC-XML-02", "XML Builder", "Validates that datetime objects are strictly converted to ISO 8601 UTC format.", "Datetime: 2026-05-04 12:00:00", "start=\"...T...Z\"", test_utc_format))
+    results.append(execute_test("TC-XML-03", "XML Builder", "Tests if dangerous characters in titles (&, <, >) are safely HTML-escaped.", "Title: 'Tom & Jerry > Live'", "Title: 'Tom &amp; Jerry &gt; Live'", test_xml_escaping))
+
+    # ---------------------------------------------------------
+    # COMPONENT B: CONFIGURATION INJECTION
+    # ---------------------------------------------------------
+    def test_fallback_rating():
+        generate_epg.CONFIG["FALLBACK_PARENTAL_RATING"] = "18"
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        generate_epg.CONFIG["FALLBACK_PARENTAL_RATING"] = "12" # reset
+        if 'rating="18"' in out: return True, "Rating updated to 18", ""
+        return False, "Rating remained at default or missing", "Config variable was not respected by the builder"
+
+    def test_user_nibbles():
+        generate_epg.CONFIG["USER_NIBBLE_1"] = "9"
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        generate_epg.CONFIG["USER_NIBBLE_1"] = "0" # reset
+        if 'userNibble1="9"' in out: return True, "userNibble1 updated to 9", ""
+        return False, "userNibble1 remained at 0", "Stagis Nibble injection failed"
+        
+    def test_country_code():
+        generate_epg.CONFIG["PARENTAL_COUNTRY_CODE"] = "USA"
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        generate_epg.CONFIG["PARENTAL_COUNTRY_CODE"] = "IND" # reset
+        if 'countryCode="USA"' in out: return True, "Country code updated to USA", ""
+        return False, "Country code failed to update", "Parental Descriptor builder ignored config"
+
+    results.append(execute_test("TC-CFG-01", "Config Engine", "Ensures global fallback variables (Parental Rating) override standard outputs.", "FALLBACK_RATING = '18'", "rating=\"18\"", test_fallback_rating))
+    results.append(execute_test("TC-CFG-02", "Config Engine", "Validates dynamic injection of mandatory Stagis User Nibbles.", "USER_NIBBLE_1 = '9'", "userNibble1=\"9\"", test_user_nibbles))
+    results.append(execute_test("TC-CFG-03", "Config Engine", "Validates parental descriptor country code modifications.", "COUNTRY_CODE = 'USA'", "countryCode=\"USA\"", test_country_code))
+
+    # ---------------------------------------------------------
+    # COMPONENT C: DESCRIPTORS & TOGGLES
+    # ---------------------------------------------------------
+    def test_toggle_short_event():
+        generate_epg.CONFIG["INCLUDE_DESCRIPTORS"]["SHORT_EVENT"] = False
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        generate_epg.CONFIG["INCLUDE_DESCRIPTORS"]["SHORT_EVENT"] = True # reset
+        if "<ShortEventDescriptor" not in out: return True, "Tag successfully excluded", ""
+        return False, "Tag was generated despite toggle", "Boolean toggle logic failed"
+
+    def test_multi_language():
+        generate_epg.CONFIG["LANGUAGES"] = ["eng", "spa"]
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        generate_epg.CONFIG["LANGUAGES"] = ["eng", "hin"] # reset
+        if 'languageCode="eng"' in out and 'languageCode="spa"' in out: return True, "Both 'eng' and 'spa' tags generated", ""
+        return False, "Language tags missing", "Language iteration loop failed"
+
+    results.append(execute_test("TC-TGL-01", "Descriptor Engine", "Validates that setting a toggle to False removes it from the XML.", "Toggle SHORT_EVENT = False", "Tag <ShortEventDescriptor> missing", test_toggle_short_event))
+    results.append(execute_test("TC-TGL-02", "Descriptor Engine", "Ensures descriptors duplicate correctly for multiple language targets.", "LANGUAGES = ['eng', 'spa']", "Contains 'eng' and 'spa' tags", test_multi_language))
     
-    bld_tests = [
-        ("TC-BLD-01", "Inject Service ID", "dummy_events", lambda: 'Service id="Test_CH"' in test_xml),
-        ("TC-BLD-02", "Format UTC Start Time", "dummy_events", lambda: 'start="2026-05-04T12:00:00Z"' in test_xml),
-        ("TC-BLD-03", "Map Translation Titles", "dummy_events", lambda: '<EventName>Mock Title</EventName>' in test_xml)
-    ]
-    for t_id, desc, inp, cond in bld_tests:
-        stat = execute_test(cond)
-        results["COMPONENT_C"].append((t_id, desc, inp, stat))
-        results["TOTAL_TESTS"] += 1; results["TOTAL_PASSED"] += (1 if stat == "PASS" else 0)
+    # ---------------------------------------------------------
+    # COMPONENT D: SCHEDULING MATH
+    # ---------------------------------------------------------
+    def test_loop_boundary():
+        generate_epg.CONFIG["PLAYOUT_DURATION_DAYS"] = 1
+        out = generate_epg.build_eventis_xml("Test_CH", dummy_events)
+        event_count = out.count("<Event id=")
+        if event_count == 48: return True, "Generated exactly 48 events", ""
+        return False, f"Generated {event_count} events", "Time math overshot or undershot the target end time."
 
-    # --- COMPONENT D: Parsing Engine ---
-    def test_parser(xml_str, expect_valid):
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".xml") as tmp:
-            tmp.write(xml_str.encode('utf-8'))
-            tmp_path = tmp.name
-        params, events = generate_epg.parse_tata_play_file(tmp_path)
-        os.remove(tmp_path)
-        return (params is not None) if expect_valid else (params is None)
+    def test_stop_time_math():
+        # Pass a custom 45-minute event
+        custom_event = [{"start": datetime(2026, 5, 4, 12, 0, 0), "duration": timedelta(minutes=45), "title": "Math Test"}]
+        generate_epg.CONFIG["PLAYOUT_DURATION_DAYS"] = 1
+        out = generate_epg.build_eventis_xml("Test_CH", custom_event)
+        if 'stop="2026-05-04T12:45:00Z"' in out: return True, "Stop time correctly calculated as +45m", ""
+        return False, "Stop time incorrect", "Duration addition failed in timedelta logic"
 
-    prs_tests = [
-        ("TC-PRS-01", "Parse valid channel tag", "Temp_Valid.xml", lambda: test_parser('<?xml version="1.0"?><Message><CaRequestParameter><parameterValue>9XM_Test</parameterValue></CaRequestParameter></Message>', True)),
-        ("TC-PRS-02", "Handle corrupted XML safely", "Temp_Broken.xml", lambda: test_parser('<Message><UnclosedTag></Message>', False))
-    ]
-    for t_id, desc, inp, cond in prs_tests:
-        stat = execute_test(cond)
-        results["COMPONENT_D"].append((t_id, desc, inp, stat))
-        results["TOTAL_TESTS"] += 1; results["TOTAL_PASSED"] += (1 if stat == "PASS" else 0)
-
-    # --- COMPONENT E: Config Toggles ---
-    def test_toggle(key, tag_name):
-        orig = generate_epg.CONFIG["INCLUDE_DESCRIPTORS"][key]
-        generate_epg.CONFIG["INCLUDE_DESCRIPTORS"][key] = False
-        out = generate_epg.build_eventis_xml("Test", dummy_events)
-        generate_epg.CONFIG["INCLUDE_DESCRIPTORS"][key] = orig
-        return tag_name not in out
-
-    cfg_tests = [
-        ("TC-CFG-01", "Toggle ShortEvent OFF", "False", lambda: test_toggle("SHORT_EVENT", "<ShortEventDescriptor")),
-        ("TC-CFG-02", "Toggle ExtEvent OFF", "False", lambda: test_toggle("EXTENDED_EVENT", "<ExtendedEventDescriptor")),
-        ("TC-CFG-03", "Toggle Parental OFF", "False", lambda: test_toggle("PARENTAL_RATING", "<ParentalRatingDescriptor")),
-        ("TC-CFG-04", "Toggle Content OFF", "False", lambda: test_toggle("CONTENT", "<ContentDescriptor"))
-    ]
-    for t_id, desc, inp, cond in cfg_tests:
-        stat = execute_test(cond)
-        results["COMPONENT_E"].append((t_id, desc, inp, stat))
-        results["TOTAL_TESTS"] += 1; results["TOTAL_PASSED"] += (1 if stat == "PASS" else 0)
+    results.append(execute_test("TC-MTH-01", "Scheduling Math", "Tests if the itertools cycle stops at exactly the 1-day mark.", "1 Day, 30m events", "48 Event Blocks Generated", test_loop_boundary))
+    results.append(execute_test("TC-MTH-02", "Scheduling Math", "Validates that event STOP time is correctly calculated from START + DURATION.", "Start: 12:00, Dur: 45m", "Stop Time: 12:45", test_stop_time_math))
 
     return results
 
 # ==========================================
-# 3. EXCEL/CSV EXPORT GENERATION
+# 3. EXCEL/CSV REPORT GENERATOR
 # ==========================================
 def generate_excel_report(results):
-    output_filename = "Test_Execution_Report.csv"
+    output_filename = "Detailed_Test_Report.csv"
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    passed = results["TOTAL_PASSED"]
-    total = results["TOTAL_TESTS"]
-    status_overall = "PASSED" if passed == total else "FAILED"
+    
+    total_tests = len(results)
+    passed_tests = sum(1 for r in results if r[7] == "PASS")
+    status_overall = "PASSED" if passed_tests == total_tests else "FAILED"
 
     with open(output_filename, mode='w', newline='', encoding='utf-8') as f:
         writer = csv.writer(f)
         
-        # Header Info
-        writer.writerow(["TEST EXECUTION REPORT"])
+        writer.writerow(["AUTOMATED TEST EXECUTION REPORT"])
         writer.writerow([])
-        writer.writerow(["Project Name", "eventIS EPG Converter"])
+        writer.writerow(["Project Name", "eventIS Dynamic Template Generator"])
         writer.writerow(["Execution Date", date_str])
-        writer.writerow(["Tester", "Automated System"])
-        writer.writerow(["Overall Status", f"{status_overall} ({passed}/{total})"])
+        writer.writerow(["Tester", "Automated QA System"])
+        writer.writerow(["Overall Status", f"{status_overall} ({passed_tests}/{total_tests})"])
         writer.writerow([])
         
-        # Table Headers
-        writer.writerow(["Test ID", "Component Evaluated", "Test Description", "Input Data", "Execution Status"])
+        headers = ["Test ID", "Component", "Description (What is happening?)", "Input Data", "Expected Case", "Actual Case", "Reason for Failing", "Status"]
+        writer.writerow(headers)
         
-        # Write Data Rows
-        for t_id, desc, inp, stat in results["COMPONENT_A"]:
-            writer.writerow([t_id, "get_utc_offset_delta", desc, inp, stat])
-            
-        for t_id, desc, inp, stat in results["COMPONENT_B"]:
-            writer.writerow([t_id, "remove_namespaces", desc, inp, stat])
-            
-        for t_id, desc, inp, stat in results["COMPONENT_C"]:
-            writer.writerow([t_id, "build_eventis_xml", desc, inp, stat])
-            
-        for t_id, desc, inp, stat in results["COMPONENT_D"]:
-            writer.writerow([t_id, "parse_tata_play_file", desc, inp, stat])
-            
-        for t_id, desc, inp, stat in results["COMPONENT_E"]:
-            writer.writerow([t_id, "Configuration Builder", desc, inp, stat])
-
-        # Footer / Defect Log
-        writer.writerow([])
-        writer.writerow(["DEFECT LOG"])
-        if passed == total:
-            writer.writerow(["No defects or unhandled exceptions were encountered. Ready for production."])
-        else:
-            writer.writerow([f"WARNING: {total - passed} defect(s) detected. Please review."])
+        for row in results:
+            writer.writerow(row)
 
     return output_filename
 
 if __name__ == "__main__":
-    print("Executing tests and generating Excel report...")
+    print("Executing detailed testing framework...")
     test_results = run_all_tests()
     file_path = generate_excel_report(test_results)
     print(f"Success! Open this file in Microsoft Excel: {os.path.abspath(file_path)}")
