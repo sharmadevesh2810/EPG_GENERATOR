@@ -11,31 +11,27 @@ from collections import defaultdict
 # CONFIGURATION PARAMETERS
 # ==========================================
 CONFIG = {
-    # Directory and File Settings
-    "INPUT_CSV": "epg_schedule.csv", 
+    "INPUT_CSV": "epg_editorial_realistic.csv", 
     "OUTPUT_DIR": "Generated eventIS Files",
     "LOG_FILE": "EPG_Conversion_Log.txt",
     
-    # Target languages for descriptors
+    # ==========================================
+    # LANGUAGE MAPPING CONTROLS
+    # ==========================================
+    # 1. The expected order of translations inside your Excel cell (separated by commas)
+    "CSV_LANGUAGE_ORDER": ["eng", "hin", "tam", "mal", "tel", "ben", "kan"],
+    
+    # 2. The actual tags to generate in the XML. 
+    # (If you only want 3 outputs, change this to ["eng", "hin", "tam"])
     "LANGUAGES": ["eng", "hin", "tam", "mal", "tel", "ben", "kan"], 
     
-    # ==========================================
-    # GLOBAL SCHEDULING VARIABLES (WITH AUTO-UTC)
-    # ==========================================
-    # Type your LOCAL IST time here (e.g., 05:30 AM IST)
     "BASE_START_TIME_LOCAL": "2026-05-04 05:30:00", 
-    
-    # The script will automatically subtract this to make the XML strict UTC
     "LOCAL_TIMEZONE_OFFSET_HOURS": 5.5,             
-    
     "DEFAULT_DURATION_MINUTES": 30,               
     "DEFAULT_EVENT_DESCRIPTION": "Standard scheduled broadcast.",
     "PLAYOUT_DURATION_DAYS": 3,                   
-    
-    # File Limit (0 = Generate ALL channels. Any other number limits output)
     "MAX_FILES_TO_GENERATE": 0, 
     
-    # XML Descriptor Toggles
     "INCLUDE_DESCRIPTORS": {
         "SHORT_EVENT": True,
         "EXTENDED_EVENT": True,
@@ -43,7 +39,6 @@ CONFIG = {
         "CONTENT": True
     },
     
-    # Mandatory eventIS/Stagis Variables
     "PARENTAL_COUNTRY_CODE": "IND",
     "FALLBACK_PARENTAL_RATING": "12",
     "FALLBACK_GENRE_ID": "6",       
@@ -66,7 +61,7 @@ logging.basicConfig(
 )
 
 def build_eventis_xml(channel_name, events):
-    """Constructs an eventIS/Stagis compliant XML string spanning the defined playout duration."""
+    """Constructs an eventIS/Stagis compliant XML string."""
     lines = []
     lines.append('<?xml version="1.0" encoding="utf-8"?>')
     lines.append('<DVB-EPG xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="1">')
@@ -75,16 +70,11 @@ def build_eventis_xml(channel_name, events):
     event_counter = 0
     toggles = CONFIG["INCLUDE_DESCRIPTORS"]
     
-    # Calculate the exact cutoff time (Start Time + X Days)
     target_end_time = events[0]["start"] + timedelta(days=CONFIG["PLAYOUT_DURATION_DAYS"])
-    
-    # The running clock for this specific channel
     current_start = events[0]["start"]
     
-    # itertools.cycle will loop your CSV row infinitely until we hit the break condition
     for event in itertools.cycle(events):
         
-        # Stop generating once the running clock hits our target end time
         if current_start >= target_end_time:
             break 
             
@@ -93,14 +83,19 @@ def build_eventis_xml(channel_name, events):
         start_str = current_start.strftime("%Y-%m-%dT%H:%M:%SZ")
         stop_str = current_stop.strftime("%Y-%m-%dT%H:%M:%SZ")
         
-        base_name = html.escape(event["title"])
+        # Use English for the base Event tag name, fallback to generic if missing
+        base_name_eng = html.escape(event["translations"].get("eng", "Unknown Event"))
 
-        lines.append(f'    <Event id="{event_counter}" name="{base_name}" start="{start_str}" stop="{stop_str}" epgStart="{start_str}" epgStop="{stop_str}" serviceOffAir="false" scrambled="true">')
+        lines.append(f'    <Event id="{event_counter}" name="{base_name_eng}" start="{start_str}" stop="{stop_str}" epgStart="{start_str}" epgStop="{stop_str}" serviceOffAir="false" scrambled="true">')
         
         if toggles.get("SHORT_EVENT", True):
             for lang in CONFIG["LANGUAGES"]:
+                # Fetch the exact translation for this language, fallback to English if the user didn't type enough commas
+                local_text = event["translations"].get(lang, base_name_eng)
+                local_text_escaped = html.escape(local_text)
+                
                 lines.append(f'      <ShortEventDescriptor languageCode="{lang}">')
-                lines.append(f'        <EventName>{base_name}</EventName>')
+                lines.append(f'        <EventName>{local_text_escaped}</EventName>')
                 lines.append(f'      </ShortEventDescriptor>')
                 
         if toggles.get("EXTENDED_EVENT", True):
@@ -118,7 +113,6 @@ def build_eventis_xml(channel_name, events):
         
         lines.append('    </Event>')
         
-        # Advance the clock and counter for the next event in the cycle
         current_start = current_stop
         event_counter += 1
             
@@ -139,9 +133,11 @@ def main():
         logging.error(f"FATAL: '{input_csv}' not found. Generating a template...")
         with open(input_csv, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
-            # --- FEATURE 2 ADDED: Header row generated in the template ---
             writer.writerow(["Channel_Name", "Event_1", "Event_2", "Event_3", "Event_4"])
-            writer.writerow(["9XM", "Morning Hits", "Bollywood Top 10", "Evening Classics", "Night Vibes"])
+            
+            # Generating a template to show exactly how you should format the cell
+            sample_cell = "Morning Hit,सुबह का हिट,காலை ஹிட்,രാവിലെ ഹിറ്റ്,ఉదయం హిట్,সকালের হিট,ಬೆಳಗಿನ ಹಿಟ್"
+            writer.writerow(["9XM", sample_cell, "Bollywood Top 10", "Evening Classics", "Night Vibes"])
         logging.info(f"-> Template '{input_csv}' generated. Open it, add your channels and events, and run again.")
         return
 
@@ -153,20 +149,14 @@ def main():
     total_events_scheduled = 0
 
     try:
-        # 1. Parse the LOCAL time the user entered
         local_start_dt = datetime.strptime(CONFIG["BASE_START_TIME_LOCAL"], "%Y-%m-%d %H:%M:%S")
-        
-        # 2. AUTO-CONVERT to strict UTC by subtracting the offset (e.g., 5.5 hours)
         base_start_dt = local_start_dt - timedelta(hours=CONFIG["LOCAL_TIMEZONE_OFFSET_HOURS"])
-        
         duration_delta = timedelta(minutes=CONFIG["DEFAULT_DURATION_MINUTES"])
     except ValueError as e:
         logging.error(f"FATAL: Invalid time format. Use YYYY-MM-DD HH:MM:SS. Error: {e}")
         return
 
     logging.info(f"Reading schedule from '{input_csv}'...")
-    logging.info(f"-> Local TV Start Time : {local_start_dt}")
-    logging.info(f"-> Converted UTC Time  : {base_start_dt} (Will be written to XML)")
     
     try:
         with open(input_csv, "r", encoding="utf-8-sig") as f:
@@ -175,24 +165,38 @@ def main():
                 if not row or not row[0].strip():
                     continue
                 
-                # --- FEATURE 2 ADDED: Skip the header row safely ---
+                # Skips the header row safely
                 if row_idx == 0 and "channel" in row[0].lower():
                     continue
                     
                 ch_name = row[0].strip()
-                event_titles = [title.strip() for title in row[1:] if title.strip()]
+                event_titles_raw = [title.strip() for title in row[1:] if title.strip()]
                 
-                if not event_titles:
+                if not event_titles_raw:
                     logging.warning(f"Row {row_idx + 1}: Skipped '{ch_name}' - No events provided.")
                     fail_count += 1
                     continue
 
                 current_start = base_start_dt
-                for title in event_titles:
+                
+                for raw_text in event_titles_raw:
+                    
+                    # --- NEW: PARSING THE COMMA-SEPARATED CELL ---
+                    title_parts = [p.strip() for p in raw_text.split(',')]
+                    event_translations = {}
+                    
+                    # Map the parts to the languages defined in CSV_LANGUAGE_ORDER
+                    for i, lang_code in enumerate(CONFIG["CSV_LANGUAGE_ORDER"]):
+                        if i < len(title_parts) and title_parts[i]:
+                            event_translations[lang_code] = title_parts[i]
+                        else:
+                            # If a translation is missing, fallback to the English title
+                            event_translations[lang_code] = title_parts[0] if title_parts else "Unknown Event"
+
                     channels_data[ch_name].append({
                         "start": current_start,
                         "duration": duration_delta,
-                        "title": title
+                        "translations": event_translations # Storing the mapped dictionary
                     })
                     current_start += duration_delta
                     total_events_scheduled += 1
@@ -206,8 +210,6 @@ def main():
     
     count_success = 0
     max_limit = CONFIG.get("MAX_FILES_TO_GENERATE", 0)
-    
-    # --- FEATURE 1 ADDED: Get the exact current date for the filenames ---
     execution_date_str = datetime.now().strftime("%Y-%m-%d")
     
     for channel_name, events in channels_data.items():
@@ -220,7 +222,6 @@ def main():
             xml_output = build_eventis_xml(channel_name, events)
             safe_channel_name = channel_name.replace(' ', '_').replace('/', '-').replace('\\', '-')
             
-            # --- FEATURE 1 ADDED: Injecting the date into the filename ---
             output_filepath = os.path.join(output_dir, f"eventIS_{safe_channel_name}_{execution_date_str}.xml")
             
             with open(output_filepath, "w", encoding="utf-8", newline="") as f:
@@ -234,7 +235,6 @@ def main():
         
     logging.info("-" * 50)
     try:
-        # Also appending the date to the ZIP archive to keep your outputs organized!
         zip_filename = f"Generated_eventIS_Files_{execution_date_str}"
         shutil.make_archive(zip_filename, 'zip', output_dir)
         logging.info(f"Archive generated successfully: {zip_filename}.zip")
@@ -244,12 +244,7 @@ def main():
     logging.info("==================================================")
     logging.info("PROCESS EXECUTION SUMMARY")
     logging.info("==================================================")
-    logging.info(f"Unique Channels in CSV    : {len(channels_data)}")
     logging.info(f"Total Files Converted     : {count_success}")
-    if max_limit > 0:
-        logging.info(f"File Limit Enforced       : {max_limit}")
-    logging.info(f"Invalid Rows Skipped      : {fail_count}")
-    logging.info(f"Target Duration           : {CONFIG['PLAYOUT_DURATION_DAYS']} Days")
     logging.info("==================================================")
 
 if __name__ == "__main__":
